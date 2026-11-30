@@ -27,6 +27,12 @@ var (
 
 	// ErrMissingDest is the error returned with the destination is empty.
 	ErrMissingDest = errors.New("missing destination")
+
+	// ErrSymlink is the error returned when the destination path, or its
+	// immediate parent, is a symbolic link. Rendering through a symlink could
+	// overwrite an unintended file, so it is refused using the same policy as
+	// the template "writeToFile" helper.
+	ErrSymlink = errors.New("refusing to render through a symlink")
 )
 
 // RenderInput is used as input to the render function.
@@ -64,12 +70,6 @@ type Renderer func(*RenderInput) (*RenderResult, error)
 // Render atomically renders a file contents to disk, returning a result of
 // whether it would have rendered and actually did render.
 func Render(i *RenderInput) (*RenderResult, error) {
-	existing, err := os.ReadFile(i.Path)
-	fileExists := !os.IsNotExist(err)
-	if err != nil && fileExists {
-		return nil, errors.Wrap(err, "failed reading file")
-	}
-
 	uid, err := lookupUser(i.User)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed looking up user")
@@ -77,6 +77,19 @@ func Render(i *RenderInput) (*RenderResult, error) {
 	gid, err := lookupGroup(i.Group)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed looking up group")
+	}
+
+	// Enforce the symlink policy before any read or write. Without this, a
+	// destination that is itself a symlink could pass the unchanged-contents
+	// short-circuit below and never reach the guard inside AtomicWrite.
+	if err := rejectSymlink(filepath.Dir(i.Path), i.Path); err != nil {
+		return nil, err
+	}
+
+	existing, err := os.ReadFile(i.Path)
+	fileExists := !os.IsNotExist(err)
+	if err != nil && fileExists {
+		return nil, errors.Wrap(err, "failed reading file")
 	}
 
 	var chownNeeded bool
@@ -119,15 +132,32 @@ func Render(i *RenderInput) (*RenderResult, error) {
 // AtomicWrite accepts a destination path and the template contents. It writes
 // the template contents to a TempFile on disk, returning if any errors occur.
 //
+// The TempFile is always created in the destination's own parent directory so
+// that the final rename stays on the same filesystem; renaming across devices
+// is not atomic (it fails with EXDEV) and would require a non-atomic copy
+// fallback, which is deliberately avoided.
+//
 // If the parent destination directory does not exist, it will be created
 // automatically with permissions 0755. To use a different permission, create
 // the directory first or use `chmod` in a Command.
 //
+// The destination path and its immediate parent are checked with Lstat and, if
+// either is a symbolic link, AtomicWrite returns ErrSymlink without touching
+// anything. This mirrors the symlink policy of the "writeToFile" template
+// helper and prevents the render from being redirected onto another file.
+//
 // If the destination path exists, all attempts will be made to preserve the
-// existing file permissions. If those permissions cannot be read, an error is
-// returned. If the file does not exist, it will be created automatically with
-// permissions 0644. To use a different permission, create the destination file
-// first or use `chmod` in a Command.
+// existing file permissions and ownership. If permissions cannot be read, an
+// error is returned. Ownership preservation is best-effort because a
+// non-privileged process may not be permitted to chown; such a failure is
+// logged rather than fatal. If the file does not exist, it is created
+// automatically with permissions 0644. To use a different permission, create
+// the destination file first or use `chmod` in a Command.
+//
+// All permission and ownership changes are applied to the TempFile before the
+// rename. The existing destination is only replaced once the new contents have
+// been fully written, synced and made ready, so any failure before that point
+// leaves the original file untouched.
 //
 // If no errors occur, the Tempfile is "renamed" (moved) to the destination
 // path.
@@ -149,12 +179,22 @@ func AtomicWrite(path string, createDestDirs bool, contents []byte, perms os.Fil
 		} else {
 			return ErrNoParentDir
 		}
+	} else if err != nil {
+		return err
+	}
+
+	// Reject symlinks before creating anything so that a redirected path can
+	// never be written. Lstat does not follow the final path component.
+	if err := rejectSymlink(parent, path); err != nil {
+		return err
 	}
 
 	f, err := os.CreateTemp(parent, "")
 	if err != nil {
 		return err
 	}
+	// The TempFile is removed on every non-rename exit path. After a
+	// successful rename the name no longer exists, making this a no-op.
 	defer os.Remove(f.Name())
 
 	if _, err := f.Write(contents); err != nil {
@@ -171,7 +211,7 @@ func AtomicWrite(path string, createDestDirs bool, contents []byte, perms os.Fil
 
 	// If the user did not explicitly set permissions, attempt to lookup the
 	// current permissions on the file. If the file does not exist, fall back to
-	// the default. Otherwise, inherit the current permissions.
+	// the default. Otherwise, inherit the current permissions and ownership.
 	var existingPerms os.FileMode = DefaultFilePerms
 	currentInfo, err := os.Stat(path)
 	if err != nil {
@@ -181,7 +221,8 @@ func AtomicWrite(path string, createDestDirs bool, contents []byte, perms os.Fil
 	} else {
 		existingPerms = currentInfo.Mode()
 
-		// The file exists, so try to preserve the ownership as well.
+		// The file exists, so try to preserve the ownership as well. This is
+		// applied to the TempFile so the replacement carries the same owner.
 		if err := preserveFilePermissions(f.Name(), currentInfo); err != nil {
 			log.Printf("[WARN] (runner) could not preserve file permissions for %q: %v",
 				f.Name(), err)
@@ -198,6 +239,8 @@ func AtomicWrite(path string, createDestDirs bool, contents []byte, perms os.Fil
 
 	// If we got this far, it means we are about to save the file. Copy the
 	// current file so we have a backup. Note that os.Link preserves the Mode.
+	// The backup is created immediately before the rename and a failure here is
+	// non-fatal: the destination itself is still replaced atomically.
 	if backup {
 		bak, old := path+".bak", path+".old.bak"
 		os.Rename(bak, old) // ignore error
@@ -210,6 +253,33 @@ func AtomicWrite(path string, createDestDirs bool, contents []byte, perms os.Fil
 
 	if err := os.Rename(f.Name(), path); err != nil {
 		return err
+	}
+
+	return nil
+}
+
+// rejectSymlink reports ErrSymlink when the destination's immediate parent or
+// the destination itself is a symbolic link. It uses Lstat so symlinks are
+// inspected rather than followed. A missing destination is permitted; only an
+// existing symlink is refused.
+func rejectSymlink(parent, path string) error {
+	dirInfo, err := os.Lstat(parent)
+	if err != nil {
+		return errors.Wrapf(err, "failed to stat directory %q", parent)
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 {
+		return errors.Wrapf(ErrSymlink, "refusing to write through symlinked directory %q", parent)
+	}
+
+	fileInfo, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return errors.Wrapf(err, "failed to stat %q", path)
+	}
+	if fileInfo.Mode()&os.ModeSymlink != 0 {
+		return errors.Wrapf(ErrSymlink, "refusing to write to symlink %q", path)
 	}
 
 	return nil

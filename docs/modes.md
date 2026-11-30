@@ -74,6 +74,35 @@ across all machines engaged in de-duplicating this template. If the values are
 different, Consul Template will be unable to resolve the template, and you will
 not get a successful render.
 
+### Render State
+
+With de-duplication enabled, Consul Template records the digest of each
+template's rendered contents after the associated child process action
+(commands and the exec reload/restart) succeeded. The digests are stored in a
+state file so they survive a process restart; use the `state_file` option to
+choose its location, otherwise one is derived from the configured prefix and
+templates.
+
+The state file changes how a restart is handled:
+
+- Content whose digest was already applied is not treated as a change, so a
+  restarted follower does not reload an unchanged child process. This is what
+  stops the reload loop that a deduplicated restart could otherwise cause.
+- The digest is only committed after every command and the child reload
+  succeeded. If an action fails, the previous digest is kept and the failed
+  content is recorded as pending, so the next run retries the action instead of
+  silently skipping it.
+- The pending record is written before the action starts. If the process dies
+  mid-action, the next start recognizes the unfinished action and retries it.
+- Only one template batch may execute at a time; the batch that owns the
+  execution right runs the actions and commits the digests.
+- A missing state file is a normal first start. A corrupt or unreadable state
+  file is logged and ignored, so the digests are recomputed rather than the
+  change being skipped.
+
+The state file contains digests, not template contents, but it can reveal which
+templates were rendered, so it is written with owner-only permissions.
+
 ## Exec Mode
 
 As of version 0.16.0, Consul Template has the ability to maintain an arbitrary

@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/hashicorp/consul-template/config"
@@ -74,6 +75,9 @@ func TestMain(m *testing.M) {
 func testDedupManager(t *testing.T, tmpls []*template.Template) *DedupManager {
 	brain := template.NewBrain()
 	dedupConfig := config.TestConfig(nil).Dedup
+	// Keep the persisted render state inside the test's temporary directory so
+	// runs do not leak state into the user's cache directory.
+	dedupConfig.StateFile = config.String(filepath.Join(t.TempDir(), "state.json"))
 	dedup, err := NewDedupManager(dedupConfig, testClients, brain, tmpls)
 	if err != nil {
 		t.Fatal(err)

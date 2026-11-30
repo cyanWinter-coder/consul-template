@@ -640,9 +640,18 @@ func (r *Runner) Signal(s os.Signal) error {
 func (r *Runner) Run() error {
 	log.Printf("[DEBUG] (runner) initiating run")
 
-	var newRenderEvent, wouldRenderAny, renderedAny bool
+	// Only one template batch may execute at a time. This makes the batch the
+	// unit that owns the right to run child actions and commit digests, so two
+	// concurrent runs cannot both claim the same change (and cannot interleave
+	// their persisted digests).
+	if r.dedup != nil {
+		defer r.dedup.LockApply()()
+	}
+
+	var newRenderEvent, wouldRenderAny, renderedAny, changedAny bool
 	runCtx := &templateRunCtx{
 		depsMap: make(map[string]dep.Dependency),
+		applies: make(map[*template.Template]string),
 	}
 
 	for _, tmpl := range r.templates {
@@ -672,11 +681,34 @@ func (r *Runner) Run() error {
 		}
 	}
 
+	// changedAny records whether any template produced content that really
+	// differs from what the child process already has. Dedup state can
+	// deliberately mark a render as not a change (identical content) or as an
+	// owed action (an interrupted one); in both cases the persisted digest,
+	// not DidRender alone, decides whether to run the child action. Without
+	// dedup state (or in dry mode), keep the original DidRender behaviour.
+	changedAny = renderedAny
+	if r.dedup != nil && !r.dry {
+		changedAny = runCtx.changed
+	}
+
 	// Always reset quiescenceRun in case this run was triggered by a quiescence timer
 	r.quiescenceRun = nil
 
 	// Perform the diff and update the known dependencies.
 	r.diffAndUpdateDeps(runCtx.depsMap)
+
+	// Persist the digests of the content that is about to be applied. This
+	// happens before the action so a crash part-way through is recognized on
+	// the next start; the digest is only promoted after every action succeeds.
+	var applyIDs []string
+	if r.dedup != nil && len(runCtx.applies) > 0 {
+		ids, err := r.dedup.BeginApply(runCtx.applies)
+		if err != nil {
+			log.Printf("[WARN] (runner) failed to begin render state update: %v", err)
+		}
+		applyIDs = ids
+	}
 
 	// Execute each command in sequence, collecting any errors that occur - this
 	// ensures all commands execute at least once.
@@ -723,12 +755,23 @@ func (r *Runner) Run() error {
 
 	// If we got this far and have a child process, we need to send the reload
 	// signal to the child process.
-	if renderedAny && r.child != nil {
+	if changedAny && r.child != nil {
 		r.childLock.RLock()
 		if err := r.child.Reload(); err != nil {
 			errs = append(errs, err)
 		}
 		r.childLock.RUnlock()
+	}
+
+	// Commit the digests only once every action in the batch has succeeded. On
+	// failure the previous digest is kept and the pending marker remains, so a
+	// later run retries instead of treating the change as applied.
+	if r.dedup != nil && len(applyIDs) > 0 {
+		if len(errs) == 0 {
+			r.dedup.CommitApply(applyIDs)
+		} else {
+			r.dedup.FailApply(applyIDs)
+		}
 	}
 
 	// If any errors were returned, convert them to an ErrorList for human
@@ -759,6 +802,15 @@ type templateRunCtx struct {
 
 	// depsMap is the set of dependencies shared across all templates.
 	depsMap map[string]dep.Dependency
+
+	// applies maps each template to the digest of the rendered contents that
+	// has to be persisted once the batch's child actions succeed.
+	applies map[*template.Template]string
+
+	// changed is true when at least one template produced content that must be
+	// applied to the child process (a real change, or an interrupted action
+	// that is being retried).
+	changed bool
 }
 
 // runTemplate is used to run a particular template. It takes as input the
@@ -945,6 +997,40 @@ func (r *Runner) runTemplate(tmpl *template.Template, runCtx *templateRunCtx) (*
 
 		renderTime := time.Now().UTC()
 
+		// Compare the freshly rendered contents with the digest that was last
+		// applied to the child process. A deduplicated follower may re-render
+		// the same data after a restart; if the content was already applied,
+		// the action must not run again. Conversely, an interrupted or failed
+		// action leaves a pending digest, so it is retried even though the
+		// destination file already matches.
+		var (
+			digest     string
+			needsApply bool
+			suppressed bool
+		)
+		if r.dedup != nil && !r.dry {
+			digest = digestContents(result.Contents)
+			needsApply = r.dedup.NeedsApply(tmpl, digest)
+			applied, hasApplied := r.dedup.AppliedDigest(tmpl)
+			if !needsApply && hasApplied && applied == digest {
+				suppressed = true
+			}
+
+			// An owed action for content that has reverted to what the child
+			// already has is settled rather than retried: NeedsApply does not
+			// report it, so there is nothing left to do.
+			if !needsApply {
+				r.dedup.SettleApply(tmpl, digest)
+			}
+
+			// Record content that is not yet the applied digest: first-time
+			// renders (so a later restart can tell) and retries. Content whose
+			// digest is already applied needs no state rewrite.
+			if needsApply || !hasApplied {
+				runCtx.applies[tmpl] = digest
+			}
+		}
+
 		// If we would have rendered this template (but we did not because the
 		// contents were the same or something), we should consider this template
 		// rendered even though the contents on disk have not been updated. We
@@ -954,6 +1040,15 @@ func (r *Runner) runTemplate(tmpl *template.Template, runCtx *templateRunCtx) (*
 			// This event would have rendered
 			event.WouldRender = true
 			event.LastWouldRender = renderTime
+		}
+
+		// Content that matches the last successfully applied digest is not a
+		// change as far as the child process is concerned, even if the renderer
+		// rewrote the file (for example to restore a missing file). The action
+		// is skipped so a restart does not reload identical content.
+		if suppressed {
+			log.Printf("[DEBUG] (runner) %s matches the applied digest, "+
+				"skipping child process action", templateConfig.Display())
 		}
 
 		// If we _actually_ rendered the template to disk, we want to run the
@@ -967,6 +1062,17 @@ func (r *Runner) runTemplate(tmpl *template.Template, runCtx *templateRunCtx) (*
 
 			// Update the contents
 			event.Contents = result.Contents
+		}
+
+		// Run the template's command when the file changed, or when an
+		// unfinished action has to be retried. A suppressed change runs no
+		// command: the child process already has this content.
+		if (result.DidRender && !suppressed) || needsApply {
+			if needsApply {
+				log.Printf("[INFO] (runner) retrying unfinished action for %s",
+					templateConfig.Display())
+			}
+			runCtx.changed = true
 
 			if !r.dry {
 				// If the template was rendered (changed) and we are not in dry-run mode,

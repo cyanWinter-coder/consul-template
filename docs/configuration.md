@@ -644,6 +644,20 @@ deduplicate {
   # This is the prefix to the path in Consul's KV store where de-duplication
   # templates will be pre-rendered and stored.
   prefix = "consul-template/dedup/"
+
+  # This is the path on disk where the digests of successfully applied renders
+  # are persisted. Persisting them lets a restarted process distinguish content
+  # that the child process already has from content that still has to be
+  # applied, so an unchanged template does not cause another reload. When this
+  # is omitted, a path is derived from the prefix and the configured templates
+  # in the user cache directory.
+  state_file = ""
+
+  # This is the session TTL used for lock acquisition.
+  ttl = "15s"
+
+  # This is the maximum amount of time to do a blocking query for.
+  block_query_wait = "60s"
 }
 ```
 

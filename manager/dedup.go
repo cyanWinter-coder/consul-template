@@ -95,6 +95,16 @@ type DedupManager struct {
 	lastWrite     map[*template.Template]uint64
 	lastWriteLock sync.RWMutex
 
+	// state persists the digests of rendered contents whose child action has
+	// been applied, so a restarted process does not treat unchanged content as
+	// a change.
+	state *renderStateStore
+
+	// applyLock serializes the execution of a template batch. Only the batch
+	// holding this lock may run the child process actions and commit the
+	// digests, so concurrent batches cannot both claim the same change.
+	applyLock sync.Mutex
+
 	// updateCh is used to indicate an update watched data
 	updateCh chan struct{}
 
@@ -107,9 +117,9 @@ type DedupManager struct {
 }
 
 // NewDedupManager creates a new Dedup manager
-func NewDedupManager(config *config.DedupConfig, clients *dep.ClientSet, brain *template.Brain, templates []*template.Template) (*DedupManager, error) {
+func NewDedupManager(dedupConfig *config.DedupConfig, clients *dep.ClientSet, brain *template.Brain, templates []*template.Template) (*DedupManager, error) {
 	d := &DedupManager{
-		config:    config,
+		config:    dedupConfig,
 		clients:   clients,
 		brain:     brain,
 		templates: templates,
@@ -118,6 +128,21 @@ func NewDedupManager(config *config.DedupConfig, clients *dep.ClientSet, brain *
 		updateCh:  make(chan struct{}, 1),
 		stopCh:    make(chan struct{}),
 	}
+
+	// The render state file tracks the digest of successfully applied renders.
+	// An explicit path wins; otherwise one is derived from the dedup prefix so
+	// restarts can suppress redundant reloads without extra configuration.
+	// Documentation for this behavior lives in docs/modes.md.
+	statePath := config.StringVal(dedupConfig.StateFile)
+	if statePath == "" {
+		statePath = defaultRenderStateFile(config.StringVal(dedupConfig.Prefix), templates)
+	}
+	d.state = openRenderStateStore(statePath)
+	if pending := d.state.pendingIDs(); len(pending) > 0 {
+		log.Printf("[INFO] (dedup) recovering %d unfinished render action(s) "+
+			"from state file %q", len(pending), statePath)
+	}
+
 	return d, nil
 }
 
@@ -278,6 +303,98 @@ func (d *DedupManager) UpdateDeps(t *template.Template, deps []dep.Dependency) e
 // UpdateCh returns a channel to watch for dependency updates
 func (d *DedupManager) UpdateCh() <-chan struct{} {
 	return d.updateCh
+}
+
+// LockApply acquires the right to execute one template batch. Only the holder
+// may run the batch's child process actions and commit the persisted digests.
+// It returns a function that releases the right.
+func (d *DedupManager) LockApply() func() {
+	d.applyLock.Lock()
+	var once sync.Once
+	return func() { once.Do(d.applyLock.Unlock) }
+}
+
+// AppliedDigest returns the digest of the last render that was successfully
+// applied to the child process, if one was recorded.
+func (d *DedupManager) AppliedDigest(t *template.Template) (string, bool) {
+	if d == nil || d.state == nil {
+		return "", false
+	}
+	return d.state.applied(t.ID())
+}
+
+// NeedsApply reports whether the rendered content must be applied to the child
+// process even if the renderer reports no change. That is the case when a
+// previous action was interrupted or failed, or when the persisted digest does
+// not match the current content.
+func (d *DedupManager) NeedsApply(t *template.Template, digest string) bool {
+	if d == nil || d.state == nil {
+		return false
+	}
+	return d.state.needsApply(t.ID(), digest)
+}
+
+// BeginApply persists a pending digest for each template before its action
+// runs, so an interrupted action is recognized after a restart. The returned
+// IDs must be passed to either CommitApply or FailApply.
+func (d *DedupManager) BeginApply(digests map[*template.Template]string) ([]string, error) {
+	if d == nil || d.state == nil || len(digests) == 0 {
+		return nil, nil
+	}
+
+	byID := make(map[string]string, len(digests))
+	ids := make([]string, 0, len(digests))
+	for tmpl, digest := range digests {
+		id := tmpl.ID()
+		byID[id] = digest
+		ids = append(ids, id)
+	}
+	if err := d.state.begin(byID); err != nil {
+		// State persistence is best-effort: failing to write it must not stop
+		// the templates from being applied. The next run recomputes safely.
+		log.Printf("[WARN] (dedup) failed to persist pending render digests: %v", err)
+	}
+	return ids, nil
+}
+
+// CommitApply records that the action for every template in the batch
+// completed successfully, making the pending digests the applied ones.
+func (d *DedupManager) CommitApply(ids []string) {
+	if d == nil || d.state == nil || len(ids) == 0 {
+		return
+	}
+	if err := d.state.commit(ids); err != nil {
+		log.Printf("[WARN] (dedup) failed to persist applied render digests: %v", err)
+	}
+}
+
+// FailApply rolls a batch back to the previously applied digests while keeping
+// the pending marker, so a later run retries the action.
+func (d *DedupManager) FailApply(ids []string) {
+	if d == nil || d.state == nil || len(ids) == 0 {
+		return
+	}
+	d.state.fail(ids)
+}
+
+// SettleApply drops an owed action for content that has reverted to the
+// previously applied digest, since the child process already has that content.
+func (d *DedupManager) SettleApply(t *template.Template, digest string) {
+	if d == nil || d.state == nil {
+		return
+	}
+	if err := d.state.settle(t.ID(), digest); err != nil {
+		log.Printf("[WARN] (dedup) failed to settle render digest: %v", err)
+	}
+}
+
+// StateFilePath returns the path of the persisted render state, or an empty
+// string when persistence is disabled.
+func (d *DedupManager) StateFilePath() string {
+	if d == nil || d.state == nil {
+		return ""
+	}
+	return d.state.path
 }
 
 // setLeader sets if we are currently the leader instance

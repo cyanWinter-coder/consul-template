@@ -334,6 +334,18 @@ func TestParse(t *testing.T) {
 			false,
 		},
 		{
+			"deduplicate_state_file",
+			`deduplicate {
+				state_file = "/var/lib/consul-template/state.json"
+			}`,
+			&Config{
+				Dedup: &DedupConfig{
+					StateFile: String("/var/lib/consul-template/state.json"),
+				},
+			},
+			false,
+		},
+		{
 			"default_left_delimiter",
 			`default_delimiters {
 				left = "<"

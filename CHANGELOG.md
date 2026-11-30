@@ -1,6 +1,11 @@
 # 123.1.4
 
 IMPROVEMENTS:
+* dedup: persist applied render digests so a restarted process does not reload
+  unchanged content. The digest is committed only after the child process action
+  succeeds; an interrupted or failed action is retried, concurrent template
+  batches are serialized, and a corrupt state file degrades to a safe
+  recomputation instead of skipping the change.
 * Revert "Prepare release 0.31.1" [GH-2201](https://github.com/hashicorp/consul-template/pull/2201)
 * Revert "Prepare release 123.1.0" [GH-2203](https://github.com/hashicorp/consul-template/pull/2203)
 * build(deps): bump github.com/go-jose/go-jose/v4 from 4.1.4 to 4.1.6 [GH-2199](https://github.com/hashicorp/consul-template/pull/2199)

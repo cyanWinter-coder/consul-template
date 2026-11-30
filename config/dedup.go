@@ -36,6 +36,12 @@ type DedupConfig struct {
 	// Controls the KV prefix used. Defaults to defaultDedupPrefix
 	Prefix *string `mapstructure:"prefix"`
 
+	// StateFile is the path on disk where the digests of successfully applied
+	// template renders are persisted. It lets a restarted process distinguish
+	// unchanged content from content that still has to be applied to the child
+	// process. When empty, a path is derived from the configured Prefix.
+	StateFile *string `mapstructure:"state_file"`
+
 	// TTL is the Session TTL used for lock acquisition, defaults to 15 seconds.
 	TTL *time.Duration `mapstructure:"ttl"`
 
@@ -59,6 +65,7 @@ func (c *DedupConfig) Copy() *DedupConfig {
 	o.Enabled = c.Enabled
 	o.MaxStale = c.MaxStale
 	o.Prefix = c.Prefix
+	o.StateFile = c.StateFile
 	o.TTL = c.TTL
 	o.BlockQueryWaitTime = c.BlockQueryWaitTime
 	return &o
@@ -94,6 +101,10 @@ func (c *DedupConfig) Merge(o *DedupConfig) *DedupConfig {
 		r.Prefix = o.Prefix
 	}
 
+	if o.StateFile != nil {
+		r.StateFile = o.StateFile
+	}
+
 	if o.TTL != nil {
 		r.TTL = o.TTL
 	}
@@ -111,6 +122,7 @@ func (c *DedupConfig) Finalize() {
 		c.Enabled = Bool(false ||
 			TimeDurationPresent(c.MaxStale) ||
 			StringPresent(c.Prefix) ||
+			StringPresent(c.StateFile) ||
 			TimeDurationPresent(c.TTL) ||
 			TimeDurationPresent(c.BlockQueryWaitTime))
 	}
@@ -121,6 +133,10 @@ func (c *DedupConfig) Finalize() {
 
 	if c.Prefix == nil {
 		c.Prefix = String(DefaultDedupPrefix)
+	}
+
+	if c.StateFile == nil {
+		c.StateFile = String("")
 	}
 
 	if c.TTL == nil {
@@ -141,12 +157,14 @@ func (c *DedupConfig) GoString() string {
 		"Enabled:%s, "+
 		"MaxStale:%s, "+
 		"Prefix:%s, "+
+		"StateFile:%s, "+
 		"TTL:%s, "+
 		"BlockQueryWaitTime:%s"+
 		"}",
 		BoolGoString(c.Enabled),
 		TimeDurationGoString(c.MaxStale),
 		StringGoString(c.Prefix),
+		StringGoString(c.StateFile),
 		TimeDurationGoString(c.TTL),
 		TimeDurationGoString(c.BlockQueryWaitTime),
 	)

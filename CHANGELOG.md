@@ -1,3 +1,12 @@
+# UNRELEASED
+
+IMPROVEMENTS:
+* template: add `scratch.Delete` for removing keys from the per-rendering scratch pad
+
+BUG FIXES:
+* template: give each rendering an isolated execution context so scratch data, function maps, and dependency sets can never leak between templates or survive a failed, panicking, or timed-out rendering
+* template: recover panics raised by template functions and attribute rendering errors to the template source path
+
 # 123.1.4
 
 IMPROVEMENTS:

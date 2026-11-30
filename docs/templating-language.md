@@ -39,6 +39,7 @@ provides the following functions:
   * [`scratch.Get`](#scratchget)
   * [`scratch.Set`](#scratchset)
   * [`scratch.SetX`](#scratchsetx)
+  * [`scratch.Delete`](#scratchdelete)
   * [`scratch.MapSet`](#scratchmapset)
   * [`scratch.MapSetX`](#scratchmapsetx)
   * [`scratch.MapValues`](#scratchmapvalues)
@@ -997,7 +998,9 @@ To learn how [`safeTree`](#safetree) was born see [CT-1131](https://github.com/h
 
 The scratchpad (or "scratch" for short) is available within the context of a
 template to store temporary data or computations. Scratch data is not shared
-between templates and is not cached between invocations.
+between templates and is not cached between invocations: each rendering
+creates a fresh, isolated scratch pad, and the pad from a failed rendering is
+discarded rather than retained for a later attempt.
 
 ### `scratch.Key`
 
@@ -1033,6 +1036,16 @@ already exists.
 
 ```golang
 {{ scratch.SetX "foo" "bar" }}
+```
+
+### `scratch.Delete`
+
+Removes the value at the given key. Deleting a key that does not exist is a
+no-op. Like every other scratch operation, the deletion only affects the
+current rendering.
+
+```golang
+{{ scratch.Delete "foo" }}
 ```
 
 ### `scratch.MapSet`

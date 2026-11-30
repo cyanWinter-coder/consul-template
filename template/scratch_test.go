@@ -165,6 +165,48 @@ func TestScratch_SetX(t *testing.T) {
 	}
 }
 
+func TestScratch_Delete(t *testing.T) {
+	cases := []struct {
+		name string
+		f    func(*Scratch)
+		e    *Scratch
+	}{
+		{
+			"existing",
+			func(s *Scratch) {
+				s.Set("foo", "bar")
+				s.Delete("foo")
+			},
+			&Scratch{
+				values: map[string]interface{}{},
+			},
+		},
+		{
+			"missing_is_noop",
+			func(s *Scratch) {
+				s.Set("foo", "bar")
+				s.Delete("baz")
+			},
+			&Scratch{
+				values: map[string]interface{}{
+					"foo": "bar",
+				},
+			},
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(fmt.Sprintf("%d_%s", i, tc.name), func(t *testing.T) {
+			var s Scratch
+			tc.f(&s)
+
+			if !reflect.DeepEqual(tc.e.values, s.values) {
+				t.Errorf("\nexp: %#v\nact: %#v", tc.e.values, s.values)
+			}
+		})
+	}
+}
+
 func TestScratch_MapSet(t *testing.T) {
 	cases := []struct {
 		name string

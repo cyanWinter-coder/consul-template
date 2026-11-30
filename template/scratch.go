@@ -55,6 +55,16 @@ func (s *Scratch) SetX(k string, v interface{}) string {
 	return ""
 }
 
+// Delete removes the value at the given key. Deleting a key that does not
+// exist is a no-op.
+func (s *Scratch) Delete(k string) string {
+	s.Lock()
+	defer s.Unlock()
+
+	delete(s.values, k)
+	return ""
+}
+
 // MapSet stores the value v into a key mk in the map named k.
 func (s *Scratch) MapSet(k, mk string, v interface{}) (string, error) {
 	s.Lock()

@@ -249,13 +249,53 @@ type ExecuteResult struct {
 	Output []byte
 }
 
+// executionContext holds the mutable state that exists only for the duration
+// of a single template rendering. Every call to Execute builds a fresh
+// context, so the scratch pad and the function map (including the closures
+// that accumulate used/missing dependencies) can never be observed by another
+// rendering, whether of the same template or a different one.
+//
+// When a rendering fails — through a parse error, a function error, a
+// recovered panic, or a timeout — the context is discarded with the failed
+// Execute call, so partially written scratch data cannot leak into a later
+// successful rendering.
+type executionContext struct {
+	// scratch is the per-rendering scratch pad. It is created once here and
+	// handed out by the "scratch" template function; nothing outside this
+	// rendering holds a reference to it.
+	scratch *Scratch
+
+	// used and missing collect the dependencies touched during this
+	// rendering. They are local to the rendering and are only returned to
+	// the caller inside ExecuteResult when the rendering succeeds.
+	used    dep.Set
+	missing dep.Set
+}
+
+// newExecutionContext returns an empty executionContext ready for one
+// rendering.
+func newExecutionContext() *executionContext {
+	return &executionContext{
+		scratch: &Scratch{},
+	}
+}
+
 // Execute evaluates this template in the provided context.
-func (t *Template) Execute(i *ExecuteInput) (*ExecuteResult, error) {
+func (t *Template) Execute(i *ExecuteInput) (result *ExecuteResult, err error) {
 	if i == nil {
 		i = &ExecuteInput{}
 	}
 
-	var used, missing dep.Set
+	// Every rendering gets its own isolated context. The local variable goes
+	// out of scope when Execute returns, so on failure (including a recovered
+	// panic) the scratch data and dependency sets are unreachable and garbage
+	// collected rather than retained for a future rendering.
+	ctx := newExecutionContext()
+	defer func() {
+		if r := recover(); r != nil {
+			err = t.wrapError(ctx, i.Brain, fmt.Errorf("template panicked: %v", r))
+		}
+	}()
 
 	tmpl := template.New("")
 	tmpl.Delims(t.leftDelim, t.rightDelim)
@@ -264,8 +304,9 @@ func (t *Template) Execute(i *ExecuteInput) (*ExecuteResult, error) {
 		newTmpl:          tmpl,
 		brain:            i.Brain,
 		env:              i.Env,
-		used:             &used,
-		missing:          &missing,
+		used:             &ctx.used,
+		missing:          &ctx.missing,
+		scratch:          ctx.scratch,
 		extFuncMap:       t.extFuncMap,
 		functionDenylist: t.functionDenylist,
 		sandboxPath:      t.sandboxPath,
@@ -279,22 +320,36 @@ func (t *Template) Execute(i *ExecuteInput) (*ExecuteResult, error) {
 		tmpl.Option("missingkey=zero")
 	}
 
-	tmpl, err := tmpl.Parse(t.contents)
+	parsed, err := tmpl.Parse(t.contents)
 	if err != nil {
-		return nil, errors.Wrap(err, "parse")
+		return nil, t.wrapError(ctx, i.Brain, errors.Wrap(err, "parse"))
 	}
 
 	// Execute the template into the writer
 	var b bytes.Buffer
-	if err := tmpl.Execute(&b, nil); err != nil {
-		return nil, errors.Wrap(redactinator(&used, i.Brain, err), "execute")
+	if err := parsed.Execute(&b, nil); err != nil {
+		return nil, t.wrapError(ctx, i.Brain, errors.Wrap(err, "execute"))
 	}
 
 	return &ExecuteResult{
-		Used:    &used,
-		Missing: &missing,
+		Used:    &ctx.used,
+		Missing: &ctx.missing,
 		Output:  b.Bytes(),
 	}, nil
+}
+
+// wrapError redacts any secret material referenced by the failed rendering and
+// then prefixes the message with the template source so callers can attribute
+// the failure to the template that produced it rather than only seeing the
+// underlying function error or panic.
+func (t *Template) wrapError(ctx *executionContext, brain *Brain, err error) error {
+	// redactinator needs a brain to recall dependency data; a rendering with
+	// no ExecuteInput (brain == nil) has nothing to redact anyway.
+	redacted := err
+	if brain != nil {
+		redacted = redactinator(&ctx.used, brain, err)
+	}
+	return errors.Wrap(redacted, t.Source())
 }
 
 func redactinator(used *dep.Set, b *Brain, err error) error {
@@ -402,11 +457,14 @@ type funcMapInput struct {
 	used             *dep.Set
 	missing          *dep.Set
 	config           *config.Config
+	// scratch is the per-rendering scratch pad owned by the execution
+	// context. It is passed in rather than created inside funcMap so that its
+	// lifecycle is tied explicitly to one rendering.
+	scratch *Scratch
 }
 
 // funcMap is the map of template functions to their respective functions.
 func funcMap(i *funcMapInput) template.FuncMap {
-	var scratch Scratch
 
 	// Get the Nomad default namespace from the client config
 	// this is done here rather than in the function to prevent an
@@ -451,7 +509,14 @@ func funcMap(i *funcMapInput) template.FuncMap {
 		"nomadVarExists":   nomadVariableExistsFunc(i.brain, i.used, i.missing, nomadNS),
 
 		// Scratch
-		"scratch": func() *Scratch { return &scratch },
+		"scratch": func() *Scratch {
+			// funcMap is always invoked from Execute with a context-owned
+			// scratch; the guard keeps direct callers of funcMap honest.
+			if i.scratch == nil {
+				i.scratch = &Scratch{}
+			}
+			return i.scratch
+		},
 
 		// Helper functions
 		"base64Decode":          base64Decode,

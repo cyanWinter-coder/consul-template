@@ -815,7 +815,9 @@ func (r *Runner) runTemplate(tmpl *template.Template, runCtx *templateRunCtx) (*
 	})
 	if err != nil {
 		if tmpl.ErrFatal() {
-			return nil, errors.Wrap(err, tmpl.Source())
+			// Execute already attributes the error to the template's source
+			// path; wrapping it again would duplicate the prefix.
+			return nil, err
 		}
 		log.Printf("[ERR] (runner) %s: %v", tmpl.Source(), err)
 		event.Error = err

@@ -18,6 +18,8 @@ import (
 	nomadapi "github.com/hashicorp/nomad/api"
 	vaultapi "github.com/hashicorp/vault/api"
 	vaultkubernetesauth "github.com/hashicorp/vault/api/auth/kubernetes"
+
+	"github.com/hashicorp/consul-template/dependency/vaulttoken"
 )
 
 // ClientSet is a collection of clients that dependencies use to communicate
@@ -28,6 +30,11 @@ type ClientSet struct {
 	vault  *vaultClient
 	consul *consulClient
 	nomad  *nomadClient
+
+	// vaultTokenSession is the single session that owns the Vault token
+	// shared by all Vault dependencies. It may be nil when no token is
+	// configured.
+	vaultTokenSession *vaulttoken.Session
 }
 
 // consulClient is a wrapper around a real Consul API client.
@@ -511,6 +518,22 @@ func (c *ClientSet) Vault() *vaultapi.Client {
 	c.RLock()
 	defer c.RUnlock()
 	return c.vault.client
+}
+
+// SetVaultTokenSession registers the session that owns the Vault token. It
+// must be called before any dependency starts fetching.
+func (c *ClientSet) SetVaultTokenSession(s *vaulttoken.Session) {
+	c.Lock()
+	defer c.Unlock()
+	c.vaultTokenSession = s
+}
+
+// VaultTokenSession returns the session that owns the Vault token, or nil
+// when no token is managed.
+func (c *ClientSet) VaultTokenSession() *vaulttoken.Session {
+	c.RLock()
+	defer c.RUnlock()
+	return c.vaultTokenSession
 }
 
 // Nomad returns the Nomad client for this set.

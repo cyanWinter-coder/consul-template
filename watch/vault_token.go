@@ -4,7 +4,6 @@
 package watch
 
 import (
-	"encoding/json"
 	"fmt"
 	"log"
 	"strings"
@@ -12,75 +11,161 @@ import (
 
 	"github.com/hashicorp/consul-template/config"
 	dep "github.com/hashicorp/consul-template/dependency"
-	"github.com/hashicorp/vault/api"
+	"github.com/hashicorp/consul-template/dependency/vaulttoken"
 )
 
-// VaultTokenWatcher monitors the vault token for updates
+// VaultTokenManager supervises the single Vault token session shared by all
+// dependencies. It owns the token renewal loop (via the session) and, when
+// configured, the Vault Agent token file watcher. A fatal session error
+// (token revoked or expired) terminates all related watches.
+type VaultTokenManager struct {
+	// session is the single token session; it is the only writer of the
+	// Vault client's token.
+	session *vaulttoken.Session
+
+	// watcher polls the Vault Agent token file, if one is configured.
+	watcher *Watcher
+
+	// errCh delivers fatal session errors and token file watcher errors.
+	errCh chan error
+
+	// doneCh is closed when the manager is stopped.
+	doneCh chan struct{}
+
+	stopOnce sync.Once
+}
+
+// VaultTokenWatcher sets up the shared Vault token session and, if
+// configured, the Vault Agent token file watcher. It returns nil when no
+// token is configured.
 func VaultTokenWatcher(
 	clients *dep.ClientSet, c *config.VaultConfig, doneCh chan struct{},
-) (*Watcher, error) {
+) (*VaultTokenManager, error) {
 	// c.Vault.Token is populated by the config code from all places
 	// vault tokens are supported. So if there is no token set here,
 	// tokens are not being used.
-	raw_token := strings.TrimSpace(config.StringVal(c.Token))
-	if raw_token == "" {
+	rawToken := strings.TrimSpace(config.StringVal(c.Token))
+	if rawToken == "" {
 		return nil, nil
 	}
 
-	unwrap := config.BoolVal(c.UnwrapToken)
-	vault := clients.Vault()
-	// get/set token once when kicked off, async after that..
-	token, err := unpackToken(vault, raw_token, unwrap)
+	retryFunc := RetryFunc(c.Retry.RetryFunc())
+	session, err := vaulttoken.NewSession(clients.Vault(), rawToken, vaulttoken.Options{
+		Unwrap:    config.BoolVal(c.UnwrapToken),
+		Renew:     config.BoolVal(c.RenewToken),
+		RetryFunc: retryFunc,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("vaultwatcher: %w", err)
 	}
-	vault.SetToken(token)
+	// All Vault reads share this session's current token generation.
+	clients.SetVaultTokenSession(session)
+	session.Start()
 
-	var once sync.Once
-	var watcher *Watcher
-	getWatcher := func() *Watcher {
-		once.Do(func() {
-			watcher = NewWatcher(&NewWatcherInput{
-				Clients:        clients,
-				RetryFuncVault: RetryFunc(c.Retry.RetryFunc()),
-			})
-		})
-		return watcher
+	m := &VaultTokenManager{
+		session: session,
+		errCh:   make(chan error, 1),
+		doneCh:  make(chan struct{}),
 	}
 
 	// Vault Agent Token File process //
 	tokenFile := strings.TrimSpace(config.StringVal(c.VaultAgentTokenFile))
 	if tokenFile != "" {
-		w := getWatcher()
-		watchLoop, err := watchTokenFile(w, tokenFile, raw_token, unwrap, doneCh)
+		w := NewWatcher(&NewWatcherInput{
+			Clients:        clients,
+			RetryFuncVault: retryFunc,
+		})
+		watchLoop, err := watchTokenFile(w, session, tokenFile, rawToken, m.doneCh)
 		if err != nil {
+			w.Stop()
+			session.Stop()
 			return nil, fmt.Errorf("vaultwatcher: %w", err)
 		}
+		m.watcher = w
 		go watchLoop()
 	}
 
-	// Vault Token Renewal process //
-	renewVault := vault.Token() != "" && config.BoolVal(c.RenewToken)
-	if renewVault {
-		w := getWatcher()
-		vt, err := dep.NewVaultTokenQuery(token)
-		if err != nil {
-			w.Stop()
-			return nil, fmt.Errorf("vaultwatcher: %w", err)
-		}
-		if _, err := w.Add(vt); err != nil {
-			w.Stop()
-			return nil, fmt.Errorf("vaultwatcher: %w", err)
-		}
+	go m.forward()
+
+	// Stop the manager when the caller is done.
+	if doneCh != nil {
+		go func() {
+			select {
+			case <-doneCh:
+				m.Stop()
+			case <-m.doneCh:
+			}
+		}()
 	}
 
-	return watcher, nil
+	return m, nil
 }
 
+// Session returns the token session owned by this manager.
+func (m *VaultTokenManager) Session() *vaulttoken.Session {
+	if m == nil {
+		return nil
+	}
+	return m.session
+}
+
+// ErrCh returns a read-only channel of fatal token errors and token file
+// watcher errors.
+func (m *VaultTokenManager) ErrCh() <-chan error {
+	if m == nil {
+		return nil
+	}
+	return m.errCh
+}
+
+// Stop halts the token session and the token file watcher.
+func (m *VaultTokenManager) Stop() {
+	if m == nil {
+		return
+	}
+	m.stopOnce.Do(func() {
+		close(m.doneCh)
+		m.session.Stop()
+		m.watcher.Stop()
+	})
+}
+
+// forward relays session and watcher errors onto errCh. A fatal session
+// error (token revoked or expired) terminates all related watches.
+func (m *VaultTokenManager) forward() {
+	var watcherErrCh <-chan error
+	if m.watcher != nil {
+		watcherErrCh = m.watcher.ErrCh()
+	}
+	for {
+		select {
+		case err := <-m.session.ErrCh():
+			log.Printf("[ERR] (vaultwatcher) token session terminated: %s", err)
+			select {
+			case m.errCh <- err:
+			case <-m.doneCh:
+			}
+			// The token is gone for good; stop the related watches.
+			m.Stop()
+			return
+		case err := <-watcherErrCh:
+			select {
+			case m.errCh <- err:
+			case <-m.doneCh:
+				return
+			}
+		case <-m.doneCh:
+			return
+		}
+	}
+}
+
+// watchTokenFile returns a loop that feeds tokens from a Vault Agent token
+// file into the session. The loop runs until stopCh is closed.
 func watchTokenFile(
-	w *Watcher, tokenFile, raw_token string, unwrap bool, doneCh chan struct{},
+	w *Watcher, session *vaulttoken.Session, tokenFile, rawToken string,
+	stopCh <-chan struct{},
 ) (func(), error) {
-	// watcher, tokenFile, raw_token, unwrap, doneCh
 	atf, err := dep.NewVaultAgentTokenQuery(tokenFile)
 	if err != nil {
 		return nil, fmt.Errorf("vaultwatcher: %w", err)
@@ -89,64 +174,24 @@ func watchTokenFile(
 		w.Stop()
 		return nil, fmt.Errorf("vaultwatcher: %w", err)
 	}
-	vault := w.clients.Vault()
 	return func() {
 		for {
 			select {
 			case v := <-w.DataCh():
-				new_raw_token := strings.TrimSpace(v.Data().(string))
-				if new_raw_token == raw_token {
+				newRawToken := strings.TrimSpace(v.Data().(string))
+				if newRawToken == rawToken {
 					break
 				}
-				token, err := unpackToken(vault, new_raw_token, unwrap)
-				switch err {
-				case nil:
-					raw_token = new_raw_token
-					vault.SetToken(token)
-				default:
-					log.Printf("[INFO] %s", err)
+				// The session swaps the token atomically and bumps the
+				// token generation; on error the old token stays in place.
+				if err := session.UpdateToken(newRawToken); err != nil {
+					log.Printf("[INFO] (vaultwatcher) %s", err)
+					break
 				}
-			case <-doneCh:
+				rawToken = newRawToken
+			case <-stopCh:
 				return
 			}
 		}
 	}, nil
-}
-
-type vaultClient interface {
-	SetToken(string)
-	Logical() *api.Logical
-}
-
-// unpackToken grabs the real token from raw_token (unwrap, etc)
-func unpackToken(client vaultClient, token string, unwrap bool) (string, error) {
-	// If vault agent specifies wrap_ttl for the token it is returned as
-	// a SecretWrapInfo struct marshalled into JSON instead of the normal raw
-	// token. This checks for that and pulls out the token if it is the case.
-	var wrapinfo api.SecretWrapInfo
-	if err := json.Unmarshal([]byte(token), &wrapinfo); err == nil {
-		token = wrapinfo.Token
-	}
-	token = strings.TrimSpace(token)
-	if token == "" {
-		return "", fmt.Errorf("empty token")
-	}
-
-	if unwrap {
-		client.SetToken(token) // needs to be set to unwrap
-		secret, err := client.Logical().Unwrap(token)
-		switch {
-		case err != nil:
-			return token, fmt.Errorf("vault unwrap: %s", err)
-		case secret == nil:
-			return token, fmt.Errorf("vault unwrap: no secret")
-		case secret.Auth == nil:
-			return token, fmt.Errorf("vault unwrap: no secret auth")
-		case secret.Auth.ClientToken == "":
-			return token, fmt.Errorf("vault unwrap: no token returned")
-		default:
-			token = secret.Auth.ClientToken
-		}
-	}
-	return token, nil
 }

@@ -573,7 +573,6 @@ func TestCanShare(t *testing.T) {
 		&FileQuery{},
 		&VaultListQuery{},
 		&VaultReadQuery{},
-		&VaultTokenQuery{},
 		&VaultWriteQuery{},
 	}
 

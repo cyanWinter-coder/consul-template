@@ -211,6 +211,18 @@ func vaultSecretRenewable(s *Secret) bool {
 	return s.Renewable
 }
 
+// checkVaultTokenSession returns the token session's fatal error when the
+// shared Vault token can no longer be used (revoked or expired), so that
+// reads fail fast with a clear error instead of continuing with a dead
+// token. It returns nil when no session is registered or the session is
+// healthy.
+func checkVaultTokenSession(clients *ClientSet) error {
+	if ts := clients.VaultTokenSession(); ts != nil {
+		return ts.Err()
+	}
+	return nil
+}
+
 // transformSecret transforms an api secret into our secret. This does not deep
 // copy underlying deep data structures, so it's not safe to modify the vault
 // secret as that may modify the data in the transformed secret.

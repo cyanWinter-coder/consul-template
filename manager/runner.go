@@ -82,7 +82,7 @@ type Runner struct {
 	dependenciesLock sync.Mutex
 
 	// token watcher
-	vaultTokenWatcher *watch.Watcher
+	vaultTokenWatcher *watch.VaultTokenManager
 	// watcher is the watcher this runner is using.
 	watcher *watch.Watcher
 
@@ -1480,19 +1480,16 @@ func newWatcher(c *config.Config, clients *dep.ClientSet) *watch.Watcher {
 	log.Printf("[INFO] (runner) creating watcher")
 
 	return watch.NewWatcher(&watch.NewWatcherInput{
-		Clients:             clients,
-		MaxStale:            config.TimeDurationVal(c.MaxStale),
-		Once:                c.Once,
-		BlockQueryWaitTime:  config.TimeDurationVal(c.BlockQueryWaitTime),
-		RenewVault:          clients.Vault().Token() != "" && config.BoolVal(c.Vault.RenewToken),
-		VaultAgentTokenFile: config.StringVal(c.Vault.VaultAgentTokenFile),
-		RetryFuncConsul:     watch.RetryFunc(c.Consul.Retry.RetryFunc()),
-		FailLookupErrors:    c.ErrOnFailedLookup,
+		Clients:            clients,
+		MaxStale:           config.TimeDurationVal(c.MaxStale),
+		Once:               c.Once,
+		BlockQueryWaitTime: config.TimeDurationVal(c.BlockQueryWaitTime),
+		RetryFuncConsul:    watch.RetryFunc(c.Consul.Retry.RetryFunc()),
+		FailLookupErrors:   c.ErrOnFailedLookup,
 		// TODO: Add a reasonable default retry - right now this only affects
 		// "local" dependencies like reading a file from disk.
 		RetryFuncDefault: nil,
 		RetryFuncVault:   watch.RetryFunc(c.Vault.Retry.RetryFunc()),
-		VaultToken:       clients.Vault().Token(),
 		RetryFuncNomad:   watch.RetryFunc(c.Nomad.Retry.RetryFunc()),
 	})
 }

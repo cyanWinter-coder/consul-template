@@ -96,6 +96,9 @@ func (d *VaultPKIQuery) Fetch(clients *ClientSet, opts *QueryOptions) (interface
 		return nil, nil, ErrStopped
 	default:
 	}
+	if err := checkVaultTokenSession(clients); err != nil {
+		return nil, nil, err
+	}
 	select {
 	case dur := <-d.sleepCh:
 		time.Sleep(dur)

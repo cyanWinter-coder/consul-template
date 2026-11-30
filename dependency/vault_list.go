@@ -46,6 +46,9 @@ func (d *VaultListQuery) Fetch(clients *ClientSet, opts *QueryOptions) (interfac
 		return nil, nil, ErrStopped
 	default:
 	}
+	if err := checkVaultTokenSession(clients); err != nil {
+		return nil, nil, err
+	}
 
 	opts = opts.Merge(&QueryOptions{})
 

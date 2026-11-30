@@ -78,15 +78,6 @@ type NewWatcherInput struct {
 	// return data after the first pass.
 	FailLookupErrors bool
 
-	// RenewVault indicates if this watcher should renew Vault tokens.
-	RenewVault bool
-
-	// VaultToken is the vault token to renew.
-	VaultToken string
-
-	// VaultAgentTokenFile is the path to Vault Agent token file
-	VaultAgentTokenFile string
-
 	// RetryFuncs specify the different ways to retry based on the upstream.
 	RetryFuncConsul  RetryFunc
 	RetryFuncDefault RetryFunc

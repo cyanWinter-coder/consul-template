@@ -13,6 +13,7 @@ import (
 
 	"github.com/hashicorp/consul-template/config"
 	dep "github.com/hashicorp/consul-template/dependency"
+	"github.com/hashicorp/consul-template/dependency/vaulttoken"
 	"github.com/hashicorp/vault/api"
 )
 
@@ -22,18 +23,13 @@ func TestVaultTokenWatcher(t *testing.T) {
 	// running vault's permissions.
 	t.Run("noop", func(t *testing.T) {
 		conf := config.DefaultVaultConfig()
-		watcher, err := VaultTokenWatcher(testClients, conf, nil)
+		manager, err := VaultTokenWatcher(testClients, conf, nil)
 		if err != nil {
 			t.Error(err)
 		}
-		defer watcher.Stop()
-		select {
-		case err := <-watcher.ErrCh():
-			if err != nil {
-				t.Error(err)
-			}
-		case <-time.After(time.Second):
-			return
+		defer manager.Stop()
+		if manager != nil {
+			t.Error("manager should be nil without a token")
 		}
 	})
 
@@ -42,16 +38,22 @@ func TestVaultTokenWatcher(t *testing.T) {
 		conf := config.DefaultVaultConfig()
 		token := vaultToken
 		conf.Token = &token
-		watcher, err := VaultTokenWatcher(testClients, conf, nil)
+		manager, err := VaultTokenWatcher(testClients, conf, nil)
 		if err != nil {
 			t.Error(err)
 		}
-		defer watcher.Stop()
-		if watcher != nil {
-			t.Error("watcher should be nil")
+		defer manager.Stop()
+		if manager == nil {
+			t.Fatal("manager should not be nil")
 		}
 		if testClients.Vault().Token() != vaultToken {
 			t.Error("Token should be " + vaultToken)
+		}
+		if manager.Session() == nil {
+			t.Error("session should be registered on the manager")
+		}
+		if testClients.VaultTokenSession() == nil {
+			t.Error("session should be registered on the client set")
 		}
 	})
 
@@ -64,11 +66,11 @@ func TestVaultTokenWatcher(t *testing.T) {
 		}
 		jsonToken := string(data)
 		conf.Token = &jsonToken
-		watcher, err := VaultTokenWatcher(testClients, conf, nil)
+		manager, err := VaultTokenWatcher(testClients, conf, nil)
 		if err != nil {
 			t.Error(err)
 		}
-		defer watcher.Stop()
+		defer manager.Stop()
 		if testClients.Vault().Token() != vaultToken {
 			t.Error("Token should be " + vaultToken)
 		}
@@ -88,17 +90,17 @@ func TestVaultTokenWatcher(t *testing.T) {
 		conf.VaultAgentTokenFile = &tokenfile
 		// test data
 		doneCh := make(chan struct{})
-		watcher, err := VaultTokenWatcher(testClients, conf, doneCh)
+		manager, err := VaultTokenWatcher(testClients, conf, doneCh)
 		if err != nil {
 			t.Error(err)
 		}
-		defer watcher.Stop()
+		defer manager.Stop()
 		// tests
 		select {
 		case <-time.After(50 * time.Millisecond):
 			// XXX remove this timer in hashicat port
 			doneCh <- struct{}{}
-		case err := <-watcher.ErrCh():
+		case err := <-manager.ErrCh():
 			t.Error(err)
 		}
 
@@ -126,14 +128,14 @@ func TestVaultTokenWatcher(t *testing.T) {
 		token := "b_token"
 		conf.Token = &token //
 		conf.RenewToken = &renew
-		watcher, err := VaultTokenWatcher(testClients, conf, nil)
+		manager, err := VaultTokenWatcher(testClients, conf, nil)
 		if err != nil {
 			t.Error(err)
 		}
-		defer watcher.Stop()
+		defer manager.Stop()
 
 		select {
-		case err := <-watcher.ErrCh():
+		case err := <-manager.ErrCh():
 			if err != nil {
 				t.Error(err)
 			}
@@ -166,9 +168,13 @@ func TestVaultTokenRefreshToken(t *testing.T) {
 		tc := tc // avoid for-loop pointer wart
 		name := fmt.Sprintf("%d_%s", i, tc.name)
 		t.Run(name, func(t *testing.T) {
+			session, err := vaulttoken.NewSession(vault, "XXX", vaulttoken.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
 			var wg sync.WaitGroup
 			dCh := make(chan struct{})
-			watchLoop, err := watchTokenFile(watcher, "", "XXX", false, dCh)
+			watchLoop, err := watchTokenFile(watcher, session, "", "XXX", dCh)
 			if err != nil {
 				t.Error(err)
 			}
@@ -185,6 +191,10 @@ func TestVaultTokenRefreshToken(t *testing.T) {
 				t.Errorf("bad token, expected: '%s', received '%s'",
 					tc.exp_token, tc.raw_token)
 			}
+			if tc.raw_token != "XXX" && session.Generation() != 2 {
+				t.Errorf("generation should be 2 after an update, got %d",
+					session.Generation())
+			}
 		})
 	}
 	watcher.Stop()
@@ -200,13 +210,11 @@ func TestVaultTokenGetToken(t *testing.T) {
 		}
 		b, _ := json.Marshal(wrapinfo)
 		testcases := []struct{ in, out string }{
-			{in: "", out: ""},
 			{in: "atoken", out: "atoken"},
 			{in: string(b), out: "btoken"},
 		}
 		for _, tc := range testcases {
-			dummy := &setTokenFaker{}
-			token, _ := unpackToken(dummy, tc.in, false)
+			token, _ := vaulttoken.Unpack(testClients.Vault(), tc.in, false)
 			if token != tc.out {
 				t.Errorf("unpackToken, wanted: '%v', got: '%v'", tc.out, token)
 			}
@@ -232,7 +240,7 @@ func TestVaultTokenGetToken(t *testing.T) {
 
 		unwrap := true
 		wrappedToken := secret.WrapInfo.Token
-		token, err := unpackToken(vault, wrappedToken, unwrap)
+		token, err := vaulttoken.Unpack(vault, wrappedToken, unwrap)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -241,13 +249,6 @@ func TestVaultTokenGetToken(t *testing.T) {
 		}
 	})
 }
-
-type setTokenFaker struct {
-	Token string
-}
-
-func (t *setTokenFaker) SetToken(token string) {}
-func (t *setTokenFaker) Logical() *api.Logical { return nil }
 
 var _ dep.Dependency = (*fakeDep)(nil)
 

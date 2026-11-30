@@ -6,6 +6,7 @@ package watch
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	dep "github.com/hashicorp/consul-template/dependency"
 )
@@ -179,5 +180,132 @@ func TestSize_returnsNumViews(t *testing.T) {
 
 	if w.Size() != 10 {
 		t.Errorf("expected %d to be %d", w.Size(), 10)
+	}
+}
+
+func TestAdd_assignsMonotonicViewIDs(t *testing.T) {
+	w := NewWatcher(&NewWatcherInput{
+		Clients: dep.NewClientSet(),
+		Once:    true,
+	})
+
+	first := &TestDep{name: "a"}
+	if _, err := w.Add(first); err != nil {
+		t.Fatal(err)
+	}
+	firstView := w.depViewMap[first.String()]
+
+	if firstView.ViewID() == 0 {
+		t.Fatal("expected new view to be assigned a non-zero id")
+	}
+
+	// Removing and re-adding the same dependency must produce a new view whose
+	// id is greater than the superseded view's id.
+	if removed := w.Remove(first); !removed {
+		t.Fatal("expected remove to succeed")
+	}
+	if w.IsCurrentView(firstView) {
+		t.Fatal("expected removed view to no longer be current")
+	}
+
+	if _, err := w.Add(first); err != nil {
+		t.Fatal(err)
+	}
+	secondView := w.depViewMap[first.String()]
+	if secondView.ViewID() <= firstView.ViewID() {
+		t.Fatalf("expected replacement view id %d to exceed %d",
+			secondView.ViewID(), firstView.ViewID())
+	}
+	if !w.IsCurrentView(secondView) {
+		t.Fatal("expected replacement view to be current")
+	}
+	if w.IsCurrentView(firstView) {
+		t.Fatal("expected superseded view to remain stale")
+	}
+}
+
+func TestRemove_invalidatesLateViewData(t *testing.T) {
+	w := NewWatcher(&NewWatcherInput{
+		Clients: dep.NewClientSet(),
+		Once:    true,
+	})
+
+	d := &TestDep{name: "late"}
+	if _, err := w.Add(d); err != nil {
+		t.Fatal(err)
+	}
+	oldView := w.depViewMap[d.String()]
+
+	// Wait for the once-poll to deliver its data, then remove the dependency.
+	select {
+	case <-w.dataCh:
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for view data")
+	}
+	if removed := w.Remove(d); !removed {
+		t.Fatal("expected remove to succeed")
+	}
+
+	// The removed view can never be current again, even if a late publish from
+	// its shutting-down poll lands after removal.
+	if w.IsCurrentView(oldView) {
+		t.Fatal("expected removed view to be stale")
+	}
+
+	// Re-adding creates a fresh, current view; the old one stays stale so its
+	// late data cannot be mistaken for data of the new subscription.
+	if _, err := w.Add(d); err != nil {
+		t.Fatal(err)
+	}
+	newView := w.depViewMap[d.String()]
+	if newView == oldView {
+		t.Fatal("expected re-add to create a new view instance")
+	}
+	if !w.IsCurrentView(newView) || w.IsCurrentView(oldView) {
+		t.Fatal("expected only the replacement view to be current")
+	}
+}
+
+func TestStop_invalidatesAllViews(t *testing.T) {
+	w := NewWatcher(&NewWatcherInput{
+		Clients: dep.NewClientSet(),
+		Once:    true,
+	})
+
+	d := &TestDep{name: "stopped"}
+	if _, err := w.Add(d); err != nil {
+		t.Fatal(err)
+	}
+	view := w.depViewMap[d.String()]
+
+	w.Stop()
+
+	if w.IsCurrentView(view) {
+		t.Fatal("expected stop to invalidate every view generation")
+	}
+	if _, ok := w.currentViewID[d.String()]; ok {
+		t.Fatal("expected currentViewID to be cleared on stop")
+	}
+}
+
+func TestView_stopIsIdempotent(t *testing.T) {
+	view, err := NewView(&NewViewInput{
+		Dependency: &TestDep{},
+		Clients:    dep.NewClientSet(),
+		ID:         1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A per-dependency remove racing with a watcher-wide stop must not panic
+	// on a double close of the stop channel.
+	view.stop()
+	view.stop()
+
+	select {
+	case <-view.stopCh:
+	default:
+		t.Fatal("expected stopCh to be closed")
 	}
 }

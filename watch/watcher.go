@@ -44,6 +44,17 @@ type Watcher struct {
 	// their string.
 	depViewMap map[string]*View
 
+	// viewGen is a monotonically increasing counter used to assign a unique
+	// id to every created view. A view that is superseded by a remove/add
+	// cycle keeps its old id, so late data from the stopped view can be
+	// distinguished from data published by its replacement.
+	viewGen uint64
+
+	// currentViewID records the id of the live view for each dependency key.
+	// Views whose id is not present here (removed, or replaced by a newer
+	// view) are considered stale and their data is dropped.
+	currentViewID map[string]uint64
+
 	// maxStale specifies the maximum staleness of a query response.
 	maxStale time.Duration
 
@@ -99,6 +110,7 @@ func NewWatcher(i *NewWatcherInput) *Watcher {
 	w := &Watcher{
 		clients:            i.Clients,
 		depViewMap:         make(map[string]*View),
+		currentViewID:      make(map[string]uint64),
 		dataCh:             make(chan *View, dataBufferSize),
 		errCh:              make(chan error),
 		serverErrCh:        make(chan error),
@@ -182,17 +194,40 @@ func (w *Watcher) Add(d dep.Dependency) (bool, error) {
 		FailLookupErrors:   w.failLookupErrors,
 		Once:               w.once,
 		RetryFunc:          retryFunc,
+		ID:                 w.nextViewID(),
 	})
 	if err != nil {
 		return false, errors.Wrap(err, "watcher")
 	}
 
-	log.Printf("[TRACE] (watcher) %s starting", d)
+	log.Printf("[TRACE] (watcher) %s starting (view id %d)", d, v.ViewID())
 
 	w.depViewMap[d.String()] = v
+	w.currentViewID[d.String()] = v.ViewID()
 	go v.poll(w.dataCh, w.errCh, w.serverErrCh)
 
 	return true, nil
+}
+
+// nextViewID returns the next unique identifier to assign to a newly created
+// view. The caller must hold the watcher lock.
+func (w *Watcher) nextViewID() uint64 {
+	w.viewGen++
+	return w.viewGen
+}
+
+// IsCurrentView reports whether the given view is still the live view for its
+// dependency. A view becomes stale once its dependency is removed or replaced
+// via a new Add, and any data it publishes afterwards must be ignored.
+func (w *Watcher) IsCurrentView(v *View) bool {
+	if v == nil {
+		return false
+	}
+	w.Lock()
+	defer w.Unlock()
+
+	id, ok := w.currentViewID[v.Dependency().String()]
+	return ok && id == v.ViewID()
 }
 
 // Watching determines if the given dependency is being watched.
@@ -217,6 +252,24 @@ func (w *Watcher) ForceWatching(d dep.Dependency, enabled bool) {
 	}
 }
 
+// TestingNextViewID allocates and returns a fresh view id without creating a
+// view. It is only used for unit testing purposes, to build views whose
+// generations are tracked the same way as production views.
+func (w *Watcher) TestingNextViewID() uint64 {
+	w.Lock()
+	defer w.Unlock()
+	return w.nextViewID()
+}
+
+// TestingSetCurrentView registers the given view as the current generation for
+// its dependency. It is only used for unit testing purposes.
+func (w *Watcher) TestingSetCurrentView(d dep.Dependency, v *View) {
+	w.Lock()
+	defer w.Unlock()
+	w.depViewMap[d.String()] = v
+	w.currentViewID[d.String()] = v.ViewID()
+}
+
 // Remove removes the given dependency from the list and stops the
 // associated View. If a View for the given dependency does not exist, this
 // function will return false. If the View does exist, this function will return
@@ -228,7 +281,11 @@ func (w *Watcher) Remove(d dep.Dependency) bool {
 	log.Printf("[DEBUG] (watcher) removing %s", d)
 
 	if view, ok := w.depViewMap[d.String()]; ok {
-		log.Printf("[TRACE] (watcher) actually removing %s", d)
+		log.Printf("[TRACE] (watcher) actually removing %s (view id %d)", d, view.ViewID())
+		// Invalidate the generation first: any data the still-shutting-down
+		// view publishes after this point will be rejected as stale, and it
+		// can never become current again (only Add can register a new view).
+		delete(w.currentViewID, d.String())
 		view.stop()
 		delete(w.depViewMap, d.String())
 		return true
@@ -264,8 +321,9 @@ func (w *Watcher) Stop() {
 		view.stop()
 	}
 
-	// Reset the map to have no views
+	// Reset the maps to have no views and invalidate every generation.
 	w.depViewMap = make(map[string]*View)
+	w.currentViewID = make(map[string]uint64)
 
 	// Close any idle TCP connections
 	w.clients.Stop()

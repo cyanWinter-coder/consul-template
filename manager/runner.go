@@ -75,6 +75,19 @@ type Runner struct {
 	// dependency sets.
 	renderEventCh chan struct{}
 
+	// renderGen is the generation counter for render batches. Each invocation
+	// of Run receives its own, monotonically increasing generation. A batch of
+	// dependency changes drained from the watcher is merged into a single
+	// generation, so all log lines produced while handling that batch can be
+	// correlated through the same id.
+	//
+	// renderGenMu guards renderGen together with publishedRenderGen. Only the
+	// latest generation is allowed to publish render events; a generation that
+	// was superseded while rendering has its results discarded.
+	renderGenMu        sync.Mutex
+	renderGen          uint64
+	publishedRenderGen uint64
+
 	// dependencies is the list of dependencies this runner is watching.
 	dependencies map[string]dep.Dependency
 
@@ -283,7 +296,8 @@ func (r *Runner) Start() {
 	// dependencies. This also forces any templates that have no dependencies to
 	// be rendered immediately (since they are already renderable).
 	log.Printf("[DEBUG] (runner) running initial templates")
-	if err := r.Run(); err != nil {
+	initialGeneration := r.beginRenderGeneration()
+	if err := r.runWithGeneration(initialGeneration); err != nil {
 		r.ErrCh <- err
 		return
 	}
@@ -421,25 +435,32 @@ func (r *Runner) Start() {
 			}
 		}
 
+		// generation is the render generation shared by every change merged
+		// into this loop iteration and the Run that renders them.
+		var generation uint64
 	OUTER:
 		select {
 		case view := <-r.watcher.DataCh():
-			// Receive this update
-			r.Receive(view.Dependency(), view.Data())
-
-			// Drain all dependency data. Given a large number of dependencies, it is
-			// feasible that we have data for more than one of them. Instead of
-			// wasting CPU cycles rendering templates when we have more dependencies
-			// waiting to be added to the brain, we drain the entire buffered channel
-			// on the watcher and then reports when it is done receiving new data
-			// which the parent select listens for.
+			// Receive this update and merge it, together with every other
+			// update already buffered in the watcher, into one render
+			// generation. An upstream hiccup can make many views report
+			// changes at once; draining them all here means a single Run
+			// renders the combined state instead of rendering once per view
+			// while more changes keep queuing up.
 			//
 			// Please see https://github.com/hashicorp/consul-template/issues/168 for
 			// more information about this optimization and the entire backstory.
+			generation = r.beginRenderGeneration()
+			r.receiveView(view, generation)
+
+			// Drain all dependency data that has already arrived. A view that
+			// keeps publishing while the drain is in progress is picked up by
+			// the next loop iteration, which starts a fresh generation, so the
+			// last change in a continuous update stream is never lost.
 			for {
 				select {
 				case view := <-r.watcher.DataCh():
-					r.Receive(view.Dependency(), view.Data())
+					r.receiveView(view, generation)
 				default:
 					break OUTER
 				}
@@ -449,7 +470,9 @@ func (r *Runner) Start() {
 			// We may get triggered by the de-duplication manager for either a change
 			// in leadership (acquired or lost lock), or an update of data for a template
 			// that we are watching.
-			log.Printf("[INFO] (runner) watcher triggered by de-duplication manager")
+			generation = r.beginRenderGeneration()
+			log.Printf("[INFO] (runner) watcher triggered by de-duplication manager (generation %d)",
+				generation)
 			break OUTER
 
 		case err := <-r.watcher.ErrCh():
@@ -477,7 +500,9 @@ func (r *Runner) Start() {
 		case tmpl := <-r.quiescenceCh:
 			// Remove the quiescence for this template from the map. This will force
 			// the upcoming Run call to actually evaluate and render the template.
-			log.Printf("[DEBUG] (runner) received template %q from quiescence", tmpl.ID())
+			generation = r.beginRenderGeneration()
+			log.Printf("[DEBUG] (runner) received template %q from quiescence (generation %d)",
+				tmpl.ID(), generation)
 			r.quiescenceRun = tmpl
 			delete(r.quiescenceMap, tmpl.ID())
 
@@ -492,12 +517,45 @@ func (r *Runner) Start() {
 		}
 
 		// If we got this far, that means we got new data or one of the timers
-		// fired, so attempt to re-render.
-		if err := r.Run(); err != nil {
+		// fired, so attempt to re-render. The whole merged batch renders under
+		// a single generation, and only the latest generation may publish its
+		// results.
+		if err := r.runWithGeneration(generation); err != nil {
 			r.ErrCh <- err
 			return
 		}
 	}
+}
+
+// beginRenderGeneration allocates and returns the id of a new render
+// generation. Every invocation of Run is preceded by exactly one call, so all
+// dependency receives, log lines and render events belonging to the same
+// merged batch share the same generation id.
+func (r *Runner) beginRenderGeneration() uint64 {
+	r.renderGenMu.Lock()
+	defer r.renderGenMu.Unlock()
+
+	r.renderGen++
+	log.Printf("[DEBUG] (runner) beginning render generation %d", r.renderGen)
+	return r.renderGen
+}
+
+// receiveView accepts data from a watcher view on behalf of the given render
+// generation. Data published by a view that was removed (or superseded by a
+// remove/add cycle) is stale and dropped; a removed view can never become
+// current again, so it cannot trigger a re-subscription. It returns true when
+// live data was actually accepted into the brain.
+func (r *Runner) receiveView(view *watch.View, generation uint64) bool {
+	if !r.watcher.IsCurrentView(view) {
+		log.Printf("[DEBUG] (runner) ignoring stale data from %s (view id %d, generation %d)",
+			view.Dependency(), view.ViewID(), generation)
+		return false
+	}
+
+	log.Printf("[DEBUG] (runner) receiving dependency %s (view id %d, generation %d)",
+		view.Dependency(), view.ViewID(), generation)
+	r.Receive(view.Dependency(), view.Data())
+	return true
 }
 
 // Stop halts the execution of this runner and its subprocesses.
@@ -637,35 +695,70 @@ func (r *Runner) Signal(s os.Signal) error {
 // completes successfully, the optional commands will be executed, if given.
 // Please note that all templates are rendered **and then** any commands are
 // executed.
+//
+// When invoked directly (e.g. by an embedding application), Run runs under a
+// render generation of its own. The Start loop uses runWithGeneration to
+// share the generation allocated for the merged batch of dependency changes.
 func (r *Runner) Run() error {
-	log.Printf("[DEBUG] (runner) initiating run")
+	return r.runWithGeneration(r.beginRenderGeneration())
+}
+
+// latestGeneration returns the id of the most recently allocated render
+// generation.
+func (r *Runner) latestGeneration() uint64 {
+	r.renderGenMu.Lock()
+	defer r.renderGenMu.Unlock()
+	return r.renderGen
+}
+
+// isCurrentGeneration reports whether the given generation is still the most
+// recent one, i.e. no newer batch of changes has been allocated since.
+func (r *Runner) isCurrentGeneration(generation uint64) bool {
+	r.renderGenMu.Lock()
+	defer r.renderGenMu.Unlock()
+	return generation >= r.renderGen
+}
+
+// claimPublish records the given generation as published if it is still
+// current. It returns false when a newer generation has taken over, in which
+// case the caller must discard the render results instead of publishing them.
+func (r *Runner) claimPublish(generation uint64) bool {
+	r.renderGenMu.Lock()
+	defer r.renderGenMu.Unlock()
+
+	if generation < r.renderGen || generation <= r.publishedRenderGen {
+		return false
+	}
+	r.publishedRenderGen = generation
+	return true
+}
+
+// runWithGeneration is the generation-aware implementation of Run.
+func (r *Runner) runWithGeneration(generation uint64) error {
+	log.Printf("[DEBUG] (runner) initiating run (generation %d)", generation)
 
 	var newRenderEvent, wouldRenderAny, renderedAny bool
 	runCtx := &templateRunCtx{
-		depsMap: make(map[string]dep.Dependency),
+		depsMap:    make(map[string]dep.Dependency),
+		generation: generation,
 	}
 
+	// Render every template first, collecting events without publishing them.
+	// Publishing is gated on still being the latest generation so a render that
+	// was superseded while in progress cannot overwrite fresher results.
+	events := make(map[string]*RenderEvent, len(r.templates))
 	for _, tmpl := range r.templates {
 		event, err := r.runTemplate(tmpl, runCtx)
 		if err != nil {
 			return err
 		}
 
-		// If there was a render event store it
 		if event != nil {
-			r.renderEventsLock.Lock()
-			r.renderEvents[tmpl.ID()] = event
-			r.renderEventsLock.Unlock()
-
-			// Record that there is at least one new render event
+			events[tmpl.ID()] = event
 			newRenderEvent = true
-
-			// Record that at least one template would have been rendered.
 			if event.WouldRender {
 				wouldRenderAny = true
 			}
-
-			// Record that at least one template was rendered.
 			if event.DidRender {
 				renderedAny = true
 			}
@@ -675,15 +768,34 @@ func (r *Runner) Run() error {
 	// Always reset quiescenceRun in case this run was triggered by a quiescence timer
 	r.quiescenceRun = nil
 
-	// Perform the diff and update the known dependencies.
+	// Only the latest generation may publish its results. A newer batch of
+	// changes may have arrived while the templates were rendering; that newer
+	// generation will render again with up-to-date data, so everything produced
+	// by this run - render events, watch-set changes, commands and signals - is
+	// discarded as a unit.
+	if !r.claimPublish(generation) {
+		log.Printf("[DEBUG] (runner) discarding superseded render results (generation %d, latest %d)",
+			generation, r.latestGeneration())
+		return nil
+	}
+
+	for id, event := range events {
+		r.renderEventsLock.Lock()
+		r.renderEvents[id] = event
+		r.renderEventsLock.Unlock()
+	}
+
+	// Perform the diff and update the known dependencies. Since only the latest
+	// generation gets here, a removed dependency cannot be re-subscribed by a
+	// stale run, and watchers still in use cannot be cancelled by one.
 	r.diffAndUpdateDeps(runCtx.depsMap)
 
 	// Execute each command in sequence, collecting any errors that occur - this
 	// ensures all commands execute at least once.
 	var errs []error
 	for _, t := range runCtx.commands {
-		log.Printf("[INFO] (runner) executing command %q from %s",
-			fmt.Sprintf("%q", t.Exec.Command), t.Display())
+		log.Printf("[INFO] (runner) executing command %q from %s (generation %d)",
+			fmt.Sprintf("%q", t.Exec.Command), t.Display(), generation)
 		env := t.Exec.Env.Copy()
 		env.Custom = append(r.childEnv(), env.Custom...)
 		if _, err := spawnChild(&spawnChildInput{
@@ -759,6 +871,12 @@ type templateRunCtx struct {
 
 	// depsMap is the set of dependencies shared across all templates.
 	depsMap map[string]dep.Dependency
+
+	// generation is the render generation under which all templates of this
+	// run are being rendered. A run whose generation is superseded before a
+	// template is written to disk aborts the write rather than publishing
+	// stale output.
+	generation uint64
 }
 
 // runTemplate is used to run a particular template. It takes as input the
@@ -920,7 +1038,19 @@ func (r *Runner) runTemplate(tmpl *template.Template, runCtx *templateRunCtx) (*
 	// render it to disk and accumulate commands for later use.
 	templateConfig := r.templateConfigFor(tmpl)
 	if templateConfig != nil {
-		log.Printf("[DEBUG] (runner) rendering %s", templateConfig.Display())
+		// A newer batch of changes may have superseded this generation while
+		// earlier templates were rendering. Do not write this template's output
+		// in that case: the latest generation will re-render everything with
+		// current data. The event is still returned so callers see an attempt,
+		// but it is discarded by runWithGeneration before publishing.
+		if !r.isCurrentGeneration(runCtx.generation) {
+			log.Printf("[DEBUG] (runner) skipping render of %s (generation %d superseded)",
+				templateConfig.Display(), runCtx.generation)
+			return event, nil
+		}
+
+		log.Printf("[DEBUG] (runner) rendering %s (generation %d)",
+			templateConfig.Display(), runCtx.generation)
 
 		// Render the template, taking dry mode into account
 		result, err := r.rendererFn(&renderer.RenderInput{

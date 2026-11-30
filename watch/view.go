@@ -52,6 +52,23 @@ type View struct {
 
 	// stopCh is used to stop polling on this View
 	stopCh chan struct{}
+
+	// stopOnce guarantees the view is only stopped a single time, even if both
+	// the watcher-wide Stop and a per-dependency Remove race to shut it down.
+	stopOnce sync.Once
+
+	// id uniquely identifies this particular view instance within the watcher.
+	// Every time a dependency is (re-)added, it gets a fresh view with a new,
+	// monotonically increasing id. Data published by a superseded view can then
+	// be recognized as stale and dropped by the watcher.
+	id uint64
+}
+
+// ViewID returns the watcher-unique, monotonically increasing identifier of
+// this view instance. A view created after a remove/add cycle for the same
+// dependency has a different id than the previous one.
+func (v *View) ViewID() uint64 {
+	return v.id
 }
 
 // NewViewInput is used as input to the NewView function.
@@ -80,6 +97,10 @@ type NewViewInput struct {
 	// RetryFunc is a function which dictates how this view should retry on
 	// upstream errors.
 	RetryFunc RetryFunc
+
+	// ID is the watcher-unique identifier assigned to this view instance. A
+	// re-created view for the same dependency gets a new, higher id.
+	ID uint64
 }
 
 // NewView constructs a new view with the given inputs.
@@ -93,6 +114,7 @@ func NewView(i *NewViewInput) (*View, error) {
 		failLookupErrors:   i.FailLookupErrors,
 		retryFunc:          i.RetryFunc,
 		stopCh:             make(chan struct{}, 1),
+		id:                 i.ID,
 	}, nil
 }
 
@@ -317,8 +339,11 @@ func rateLimiter(start time.Time) time.Duration {
 	return 0
 }
 
-// stop halts polling of this view.
+// stop halts polling of this view. It is safe to call multiple times, which
+// can happen when a per-dependency Remove races with a watcher-wide Stop.
 func (v *View) stop() {
-	v.dependency.Stop()
-	close(v.stopCh)
+	v.stopOnce.Do(func() {
+		v.dependency.Stop()
+		close(v.stopCh)
+	})
 }
